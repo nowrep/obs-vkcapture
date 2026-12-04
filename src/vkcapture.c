@@ -56,6 +56,7 @@ void (*p_glGetUnsignedBytei_vEXT)(unsigned int target, unsigned int index, unsig
 #define VK_COLOR_SPACE_SRGB_NONLINEAR_KHR        0
 #define VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT  1000104002
 #define VK_COLOR_SPACE_HDR10_ST2084_EXT          1000104008
+#define VK_COLOR_SPACE_PASS_THROUGH_EXT          1000104013
 
 enum vkcapture_import_attempt {
     IMPORT_DEFAULT = 0,
@@ -157,6 +158,26 @@ static enum gs_color_format drm_format_to_gs(int32_t drm)
         }
     }
     return GS_UNKNOWN;
+}
+
+// Proton's Wine Wayland driver uses PASS_THROUGH for HDR swapchains, infer from format
+static uint32_t resolve_color_space(uint32_t color_space, int32_t drm_format)
+{
+    if (color_space != VK_COLOR_SPACE_PASS_THROUGH_EXT)
+        return color_space;
+
+    switch (drm_format) {
+    case DRM_FORMAT_ARGB2101010:
+    case DRM_FORMAT_XRGB2101010:
+    case DRM_FORMAT_ABGR2101010:
+    case DRM_FORMAT_XBGR2101010:
+        return VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    case DRM_FORMAT_ABGR16161616F:
+    case DRM_FORMAT_XBGR16161616F:
+        return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+    default:
+        return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    }
 }
 
 static void cursor_create(vkcapture_source_t *ctx)
@@ -477,9 +498,10 @@ static void vkcapture_source_video_tick(void *data, float seconds)
         } else if (ctx->buf_id != client->buf_id) {
             destroy_texture(ctx);
             memcpy(&ctx->tdata, &client->tdata, sizeof(client->tdata));
+            ctx->tdata.color_space = resolve_color_space(ctx->tdata.color_space, ctx->tdata.format);
 
-            blog(LOG_INFO, "Creating texture from dmabuf %dx%d modifier:%" PRIu64,
-                    ctx->tdata.width, ctx->tdata.height, ctx->tdata.modifier);
+            blog(LOG_INFO, "Creating texture from dmabuf %dx%d modifier:%" PRIu64 " color_space:%u",
+                    ctx->tdata.width, ctx->tdata.height, ctx->tdata.modifier, ctx->tdata.color_space);
 
             uint32_t strides[4];
             uint32_t offsets[4];
