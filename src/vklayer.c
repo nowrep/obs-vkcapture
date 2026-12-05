@@ -18,6 +18,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "vklayer.h"
 #include "capture.h"
+#include "wlcolor.h"
 #include "utils.h"
 
 #include <stdio.h>
@@ -64,7 +65,10 @@ struct vk_swap_data {
     VkExtent2D image_extent;
     VkFormat format;
     VkColorSpaceKHR color_space;
+    VkColorSpaceKHR sent_color_space;
     uint64_t winid;
+    uint32_t wl_surface_id;
+    uint32_t wl_generation;
     VkImage export_image;
     VkFormat export_format;
     VkDeviceMemory export_mem;
@@ -101,6 +105,7 @@ struct vk_surf_data {
     struct vk_obj_node node;
 
     uint64_t winid;
+    uint32_t wl_surface_id;
 };
 
 struct vk_inst_data {
@@ -462,23 +467,22 @@ static void vk_shtex_free(struct vk_data *data)
 /* ------------------------------------------------------------------------- */
 
 static void add_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf,
-        uint64_t winid, const VkAllocationCallbacks *ac)
+        uint64_t winid, uint32_t wl_surface_id, const VkAllocationCallbacks *ac)
 {
     struct vk_surf_data *surf_data = vk_alloc(
             ac, sizeof(struct vk_surf_data), _Alignof(struct vk_surf_data),
             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (surf_data) {
         surf_data->winid = winid;
+        surf_data->wl_surface_id = wl_surface_id;
 
         add_obj_data(&idata->surfaces, (uint64_t)surf, surf_data);
     }
 }
 
-static uint64_t find_surf_winid(struct vk_inst_data *idata, VkSurfaceKHR surf)
+static struct vk_surf_data *find_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf)
 {
-    struct vk_surf_data *surf_data = (struct vk_surf_data *)get_obj_data(
-            &idata->surfaces, (uint64_t)surf);
-    return surf_data ? surf_data->winid : 0;
+    return (struct vk_surf_data *)get_obj_data(&idata->surfaces, (uint64_t)surf);
 }
 
 static void remove_free_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf,
@@ -878,6 +882,27 @@ static inline bool vk_shtex_init_vulkan_tex(struct vk_data *data,
     return true;
 }
 
+static VkColorSpaceKHR resolve_color_space(struct vk_swap_data *swap)
+{
+    if (swap->color_space != VK_COLOR_SPACE_PASS_THROUGH_EXT) {
+        return swap->color_space;
+    }
+    swap->wl_generation = wlcolor_generation();
+    return wlcolor_declared(swap->wl_surface_id, swap->color_space);
+}
+
+static void vk_shtex_send(struct vk_swap_data *swap, VkColorSpaceKHR color_space)
+{
+    swap->sent_color_space = color_space;
+    hlog("Color space %d", color_space);
+
+    capture_init_shtex(swap->image_extent.width, swap->image_extent.height,
+        vk_format_to_drm(swap->export_format),
+        swap->dmabuf_strides, swap->dmabuf_offsets, swap->dmabuf_modifier,
+        swap->winid, /*flip*/false, color_space,
+        swap->dmabuf_nfd, swap->dmabuf_fds);
+}
+
 static bool vk_shtex_init(struct vk_data *data, struct vk_swap_data *swap)
 {
     if (!vk_shtex_init_vulkan_tex(data, swap)) {
@@ -886,11 +911,7 @@ static bool vk_shtex_init(struct vk_data *data, struct vk_swap_data *swap)
 
     data->cur_swap = swap;
 
-    capture_init_shtex(swap->image_extent.width, swap->image_extent.height,
-        vk_format_to_drm(swap->export_format),
-        swap->dmabuf_strides, swap->dmabuf_offsets, swap->dmabuf_modifier,
-        swap->winid, /*flip*/false, swap->color_space,
-        swap->dmabuf_nfd, swap->dmabuf_fds);
+    vk_shtex_send(swap, resolve_color_space(swap));
 
     hlog("------------------ vulkan capture started ------------------");
     return true;
@@ -1240,6 +1261,14 @@ static void vk_capture(struct vk_data *data, VkQueue queue,
         if (swap != data->cur_swap) {
             vk_shtex_free(data);
             return;
+        }
+
+        if (swap->color_space == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+                swap->wl_surface_id && swap->wl_generation != wlcolor_generation()) {
+            VkColorSpaceKHR color_space = resolve_color_space(swap);
+            if (color_space != swap->sent_color_space) {
+                vk_shtex_send(swap, color_space);
+            }
         }
 
         vk_shtex_capture(data, &data->funcs, swap, 0, queue, info);
@@ -1765,7 +1794,10 @@ OBS_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *cinfo,
             swap_data->image_extent = cinfo->imageExtent;
             swap_data->format = cinfo->imageFormat;
             swap_data->color_space = cinfo->imageColorSpace;
-            swap_data->winid = find_surf_winid(data->inst_data, cinfo->surface);
+            struct vk_surf_data *surf_data = find_surf_data(data->inst_data, cinfo->surface);
+            swap_data->winid = surf_data ? surf_data->winid : 0;
+            swap_data->wl_surface_id = surf_data ? surf_data->wl_surface_id : 0;
+            swap_data->wl_generation = 0;
             swap_data->export_image = VK_NULL_HANDLE;
             swap_data->export_mem = VK_NULL_HANDLE;
             swap_data->image_count = count;
@@ -1821,7 +1853,7 @@ static VkResult VKAPI_CALL OBS_CreateXcbSurfaceKHR(
 
     VkResult res = ifuncs->CreateXcbSurfaceKHR(inst, info, ac, surf);
     if ((res == VK_SUCCESS) && idata->valid)
-        add_surf_data(idata, *surf, info->window, ac);
+        add_surf_data(idata, *surf, info->window, 0, ac);
     return res;
 }
 #endif
@@ -1840,7 +1872,7 @@ static VkResult VKAPI_CALL OBS_CreateXlibSurfaceKHR(
 
     VkResult res = ifuncs->CreateXlibSurfaceKHR(inst, info, ac, surf);
     if ((res == VK_SUCCESS) && idata->valid)
-        add_surf_data(idata, *surf, info->window, ac);
+        add_surf_data(idata, *surf, info->window, 0, ac);
     return res;
 }
 #endif
@@ -1857,9 +1889,12 @@ static VkResult VKAPI_CALL OBS_CreateWaylandSurfaceKHR(
     struct vk_inst_data *idata = get_inst_data(inst);
     struct vk_inst_funcs *ifuncs = &idata->funcs;
 
+    wlcolor_install();
+
     VkResult res = ifuncs->CreateWaylandSurfaceKHR(inst, info, ac, surf);
     if ((res == VK_SUCCESS) && idata->valid) {
-        add_surf_data(idata, *surf, (uintptr_t)info->surface, ac);
+        add_surf_data(idata, *surf, (uintptr_t)info->surface,
+                wlcolor_surface_id(info->surface), ac);
     }
     return res;
 }
