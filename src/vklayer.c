@@ -1025,6 +1025,9 @@ static void vk_shtex_capture(struct vk_data *data,
     VkImage cur_backbuffer = swap->swap_images[image_index];
 
     struct vk_queue_data *queue_data = get_queue_data(data, queue);
+    if (!queue_data) {
+        return;
+    }
     uint32_t fam_idx = queue_data->fam_idx;
 
     const uint32_t image_count = swap->image_count;
@@ -1566,6 +1569,7 @@ static VkResult VKAPI_CALL OBS_CreateDevice(VkPhysicalDevice phy_device,
     GETADDR(GetMemoryFdKHR);
     GETADDR(CreateSemaphore);
     GETADDR(DestroySemaphore);
+    GETADDR(GetDeviceQueue2);
 
     dfuncs->GetImageDrmFormatModifierPropertiesEXT = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)
         gdpa(device, "vkGetImageDrmFormatModifierPropertiesEXT");
@@ -1652,15 +1656,30 @@ static VkResult VKAPI_CALL OBS_CreateDevice(VkPhysicalDevice phy_device,
                 queue_index < queue_count; ++queue_index) {
             const uint32_t family_index =
                 queue_info->queueFamilyIndex;
-            VkQueue queue;
-            data->funcs.GetDeviceQueue(device, family_index,
-                    queue_index, &queue);
+            VkQueue queue = VK_NULL_HANDLE;
+            if (queue_info->flags) {
+                VkDeviceQueueInfo2 qinfo = {
+                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+                    .pNext = NULL,
+                    .flags = queue_info->flags,
+                    .queueFamilyIndex = family_index,
+                    .queueIndex = queue_index,
+                };
+                data->funcs.GetDeviceQueue2(device, &qinfo, &queue);
+            } else {
+                data->funcs.GetDeviceQueue(device, family_index,
+                        queue_index, &queue);
+            }
+            if (queue == VK_NULL_HANDLE) {
+                continue;
+            }
             const bool supports_transfer =
                 (queue_family_properties[family_index]
                  .queueFlags &
                  (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                   VK_QUEUE_TRANSFER_BIT)) != 0;
             const bool supports_graphics =
+                !(queue_info->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) &&
                 (queue_family_properties[family_index]
                  .queueFlags &
                  (VK_QUEUE_GRAPHICS_BIT)) != 0;

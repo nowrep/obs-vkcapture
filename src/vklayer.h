@@ -127,6 +127,7 @@ struct vk_device_funcs {
     DEF_FUNC(CmdBlitImage);
     DEF_FUNC(CmdPipelineBarrier);
     DEF_FUNC(GetDeviceQueue);
+    DEF_FUNC(GetDeviceQueue2);
     DEF_FUNC(QueueSubmit);
     DEF_FUNC(CreateCommandPool);
     DEF_FUNC(DestroyCommandPool);
