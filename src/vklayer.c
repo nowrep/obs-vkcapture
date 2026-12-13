@@ -65,6 +65,7 @@ struct vk_swap_data {
     VkFormat format;
     VkColorSpaceKHR color_space;
     uint64_t winid;
+    bool is_x11;
     VkImage export_image;
     VkFormat export_format;
     VkDeviceMemory export_mem;
@@ -101,6 +102,7 @@ struct vk_surf_data {
     struct vk_obj_node node;
 
     uint64_t winid;
+    bool is_x11;
 };
 
 struct vk_inst_data {
@@ -462,23 +464,26 @@ static void vk_shtex_free(struct vk_data *data)
 /* ------------------------------------------------------------------------- */
 
 static void add_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf,
-        uint64_t winid, const VkAllocationCallbacks *ac)
+        uint64_t winid, bool is_x11, const VkAllocationCallbacks *ac)
 {
     struct vk_surf_data *surf_data = vk_alloc(
             ac, sizeof(struct vk_surf_data), _Alignof(struct vk_surf_data),
             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (surf_data) {
         surf_data->winid = winid;
+        surf_data->is_x11 = is_x11;
 
         add_obj_data(&idata->surfaces, (uint64_t)surf, surf_data);
     }
 }
 
-static uint64_t find_surf_winid(struct vk_inst_data *idata, VkSurfaceKHR surf)
+static void find_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf,
+        uint64_t *winid, bool *is_x11)
 {
     struct vk_surf_data *surf_data = (struct vk_surf_data *)get_obj_data(
             &idata->surfaces, (uint64_t)surf);
-    return surf_data ? surf_data->winid : 0;
+    *winid = surf_data ? surf_data->winid : 0;
+    *is_x11 = surf_data ? surf_data->is_x11 : false;
 }
 
 static void remove_free_surf_data(struct vk_inst_data *idata, VkSurfaceKHR surf,
@@ -1222,6 +1227,10 @@ static void vk_capture(struct vk_data *data, VkQueue queue,
     // Use first swapchain ??
     struct vk_swap_data *swap = get_swap_data(data, info->pSwapchains[0]);
 
+    if (swap && swap->is_x11 && swap->winid) {
+        capture_set_x11_winid((uint32_t)swap->winid);
+    }
+
     capture_update_socket();
 
     if (capture_should_stop()) {
@@ -1765,7 +1774,10 @@ OBS_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *cinfo,
             swap_data->image_extent = cinfo->imageExtent;
             swap_data->format = cinfo->imageFormat;
             swap_data->color_space = cinfo->imageColorSpace;
-            swap_data->winid = find_surf_winid(data->inst_data, cinfo->surface);
+            find_surf_data(data->inst_data, cinfo->surface, &swap_data->winid, &swap_data->is_x11);
+            if (swap_data->is_x11 && swap_data->winid) {
+                capture_set_x11_winid((uint32_t)swap_data->winid);
+            }
             swap_data->export_image = VK_NULL_HANDLE;
             swap_data->export_mem = VK_NULL_HANDLE;
             swap_data->image_count = count;
@@ -1820,8 +1832,10 @@ static VkResult VKAPI_CALL OBS_CreateXcbSurfaceKHR(
     struct vk_inst_funcs *ifuncs = &idata->funcs;
 
     VkResult res = ifuncs->CreateXcbSurfaceKHR(inst, info, ac, surf);
-    if ((res == VK_SUCCESS) && idata->valid)
-        add_surf_data(idata, *surf, info->window, ac);
+    if ((res == VK_SUCCESS) && idata->valid) {
+        add_surf_data(idata, *surf, info->window, true, ac);
+        capture_set_x11_winid((uint32_t)info->window);
+    }
     return res;
 }
 #endif
@@ -1839,8 +1853,10 @@ static VkResult VKAPI_CALL OBS_CreateXlibSurfaceKHR(
     struct vk_inst_funcs *ifuncs = &idata->funcs;
 
     VkResult res = ifuncs->CreateXlibSurfaceKHR(inst, info, ac, surf);
-    if ((res == VK_SUCCESS) && idata->valid)
-        add_surf_data(idata, *surf, info->window, ac);
+    if ((res == VK_SUCCESS) && idata->valid) {
+        add_surf_data(idata, *surf, info->window, true, ac);
+        capture_set_x11_winid((uint32_t)info->window);
+    }
     return res;
 }
 #endif
@@ -1859,7 +1875,7 @@ static VkResult VKAPI_CALL OBS_CreateWaylandSurfaceKHR(
 
     VkResult res = ifuncs->CreateWaylandSurfaceKHR(inst, info, ac, surf);
     if ((res == VK_SUCCESS) && idata->valid) {
-        add_surf_data(idata, *surf, (uintptr_t)info->surface, ac);
+        add_surf_data(idata, *surf, (uintptr_t)info->surface, false, ac);
     }
     return res;
 }
