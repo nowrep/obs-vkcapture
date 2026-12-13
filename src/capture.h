@@ -89,7 +89,20 @@ struct capture_control_data {
 #define CAPTURE_CONTROL_DATA_SIZE 32
 static_assert(sizeof(struct capture_control_data) == CAPTURE_CONTROL_DATA_SIZE, "size mismatch");
 
+struct capture_title_data {
+    uint8_t type;
+    char title[256];
+    uint8_t padding[3];
+} __attribute__((packed));
+
+#define CAPTURE_TITLE_DATA_TYPE 12
+#define CAPTURE_TITLE_DATA_SIZE 260
+static_assert(sizeof(struct capture_title_data) == CAPTURE_TITLE_DATA_SIZE, "size mismatch");
+
+#define CAPTURE_MAX_DATA_SIZE CAPTURE_TITLE_DATA_SIZE
+
 void capture_init();
+void capture_set_x11_winid(uint32_t winid);
 void capture_update_socket();
 void capture_init_shtex(
         int width, int height, int format, int strides[4],

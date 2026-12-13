@@ -78,6 +78,7 @@ typedef struct {
     bool unresponsive;
     struct capture_client_data cdata;
     struct capture_texture_data tdata;
+    char window_title[256];
     pid_t pid;
 } vkcapture_client_t;
 
@@ -98,12 +99,15 @@ typedef struct {
 #if HAVE_X11_XCB
     xcb_xcursor_t *xcursor;
     uint32_t root_winid;
+    uint32_t toplevel_winid;
+    bool winid_resolved;
 #endif
     bool show_cursor;
     bool allow_transparency;
     bool window_match;
     bool window_exclude;
     const char *window;
+    char *window_title_filter;
     pid_t pid;
 
     int buf_id;
@@ -297,8 +301,125 @@ static void cursor_render(vkcapture_source_t *ctx)
 #endif
 }
 
+#if HAVE_X11_XCB
+static void resolve_x11_window_ids(vkcapture_source_t *ctx)
+{
+    if (ctx->winid_resolved || !ctx->tdata.winid) {
+        return;
+    }
+    ctx->winid_resolved = true;
+
+    if (!xcb) {
+        xcb = xcb_connect(NULL, NULL);
+        if (!xcb || xcb_connection_has_error(xcb)) {
+            if (xcb) {
+                xcb_disconnect(xcb);
+                xcb = NULL;
+            }
+            return;
+        }
+    }
+
+    xcb_window_t cur = ctx->tdata.winid;
+    for (int depth = 0; depth < 16 && cur != 0; depth++) {
+        xcb_query_tree_cookie_t c = xcb_query_tree_unchecked(xcb, cur);
+        xcb_generic_error_t *err = NULL;
+        xcb_query_tree_reply_t *r = xcb_query_tree_reply(xcb, c, &err);
+        if (err) {
+            free(err);
+        }
+        if (!r) {
+            break;
+        }
+        ctx->root_winid = r->root;
+        xcb_window_t parent = r->parent;
+        free(r);
+        if (parent == ctx->root_winid || parent == 0 || parent == cur) {
+            ctx->toplevel_winid = cur;
+            break;
+        }
+        cur = parent;
+    }
+}
+
+static uint32_t get_active_x11_window(xcb_window_t root)
+{
+    static xcb_connection_t *atom_xcb = NULL;
+    static xcb_atom_t net_active_atom = 0;
+    static int64_t last_check_ns = 0;
+    static uint32_t cached_active = 0;
+
+    const int64_t now = clock_ns();
+    if (atom_xcb == xcb && now - last_check_ns < 30000000) {
+        return cached_active;
+    }
+    last_check_ns = now;
+
+    if (atom_xcb != xcb) {
+        atom_xcb = xcb;
+        net_active_atom = 0;
+        cached_active = 0;
+    }
+
+    if (!net_active_atom) {
+        const char name[] = "_NET_ACTIVE_WINDOW";
+        xcb_intern_atom_cookie_t ac = xcb_intern_atom_unchecked(xcb, 0, sizeof(name) - 1, name);
+        xcb_generic_error_t *err = NULL;
+        xcb_intern_atom_reply_t *ar = xcb_intern_atom_reply(xcb, ac, &err);
+        if (err) {
+            free(err);
+        }
+        if (!ar) {
+            return 0;
+        }
+        net_active_atom = ar->atom;
+        free(ar);
+    }
+
+    xcb_get_property_cookie_t pc = xcb_get_property_unchecked(
+        xcb, 0, root, net_active_atom, XCB_ATOM_WINDOW, 0, 1);
+    xcb_generic_error_t *err = NULL;
+    xcb_get_property_reply_t *pr = xcb_get_property_reply(xcb, pc, &err);
+    if (err) {
+        free(err);
+    }
+    if (!pr) {
+        return cached_active;
+    }
+
+    uint32_t active = 0;
+    if (pr->format == 32 && xcb_get_property_value_length(pr) >= 4) {
+        active = *(const uint32_t *)xcb_get_property_value(pr);
+    }
+    free(pr);
+
+    cached_active = active;
+    return cached_active;
+}
+#endif
+
+static bool cursor_is_window_active(vkcapture_source_t *ctx)
+{
+#if HAVE_X11_XCB
+    resolve_x11_window_ids(ctx);
+    if (!xcb || xcb_connection_has_error(xcb) || !ctx->root_winid || !ctx->toplevel_winid) {
+        return true;
+    }
+    const uint32_t active = get_active_x11_window(ctx->root_winid);
+    return active == ctx->toplevel_winid || active == ctx->tdata.winid;
+#else
+    UNUSED_PARAMETER(ctx);
+    return true;
+#endif
+}
+
 static void destroy_texture(vkcapture_source_t *ctx)
 {
+#if HAVE_X11_XCB
+    ctx->root_winid = 0;
+    ctx->toplevel_winid = 0;
+    ctx->winid_resolved = false;
+#endif
     if (!ctx->texture) {
         return;
     }
@@ -320,6 +441,7 @@ static void vkcapture_source_destroy(void *data)
 
     destroy_texture(ctx);
     cursor_destroy(ctx);
+    bfree(ctx->window_title_filter);
 
     bfree(ctx);
 }
@@ -343,6 +465,10 @@ static void vkcapture_source_update(void *data, obs_data_t *settings)
     if (!strlen(ctx->window)) {
         ctx->window = NULL;
     }
+
+    const char *title_filter = obs_data_get_string(settings, "window_title_filter");
+    bfree(ctx->window_title_filter);
+    ctx->window_title_filter = (title_filter && *title_filter) ? bstrdup(title_filter) : NULL;
 
     ctx->pid = obs_data_get_int(settings, "pid");
 }
@@ -368,29 +494,34 @@ static void *vkcapture_source_create(obs_data_t *settings, obs_source_t *source)
     return ctx;
 }
 
+static bool client_matches_source(const vkcapture_source_t *ctx, const vkcapture_client_t *c)
+{
+    if (ctx->window) {
+        bool match = !strcmp(c->cdata.exe, ctx->window);
+        if (!((ctx->window_match && match) || (ctx->window_exclude && !match))) {
+            return false;
+        }
+    }
+    if (ctx->pid && ctx->pid != c->pid) {
+        return false;
+    }
+    if (ctx->window_title_filter) {
+        if (!c->window_title[0] || !strcasestr(c->window_title, ctx->window_title_filter)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static vkcapture_client_t *find_matching_client(vkcapture_source_t *ctx)
 {
-    vkcapture_client_t *client = NULL;
-    if (ctx->window) {
-        for (size_t i = server.clients.num; i > 0; i--) {
-            vkcapture_client_t *c = server.clients.array + i - 1;
-            bool match = !strcmp(c->cdata.exe, ctx->window);
-            if ((ctx->window_match && match) || (ctx->window_exclude && !match)) {
-                if (ctx->pid) {
-                    if (ctx->pid == c->pid) {
-                        client = c;
-                        break;
-                    }
-                } else {
-                    client = c;
-                    break;
-                }
-            }
+    for (size_t i = server.clients.num; i > 0; i--) {
+        vkcapture_client_t *c = server.clients.array + i - 1;
+        if (client_matches_source(ctx, c)) {
+            return c;
         }
-    } else if (server.clients.num) {
-        client = server.clients.array + server.clients.num - 1;
     }
-    return client;
+    return NULL;
 }
 
 static vkcapture_client_t *find_client_by_id(int id)
@@ -576,6 +707,7 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
     if (ctx->show_cursor) {
         cursor_update(ctx);
     }
+    const bool draw_cursor = ctx->show_cursor && cursor_is_window_active(ctx);
 
     pthread_mutex_lock(&server.mutex);
     vkcapture_client_t *client = find_client_by_id(ctx->client_id);
@@ -707,14 +839,14 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
     while (gs_effect_loop(effect, tech_name)) {
         gs_effect_set_float(gs_effect_get_param_by_name(effect, "multiplier"), multiplier);
         gs_draw_sprite(ctx->texture, ctx->tdata.flip ? GS_FLIP_V : 0, 0, 0);
-        if (ctx->allow_transparency && ctx->show_cursor) {
+        if (ctx->allow_transparency && draw_cursor) {
             cursor_render(ctx);
         }
     }
 
     gs_enable_framebuffer_srgb(previous);
 
-    if (!ctx->allow_transparency && ctx->show_cursor) {
+    if (!ctx->allow_transparency && draw_cursor) {
         effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
         tech_name = "Draw";
         multiplier = 1.f;
@@ -752,6 +884,7 @@ static void vkcapture_source_get_defaults(obs_data_t *defaults)
 {
     obs_data_set_default_bool(defaults, "show_cursor", true);
     obs_data_set_default_bool(defaults, "allow_transparency", false);
+    obs_data_set_default_string(defaults, "window_title_filter", "");
 }
 
 static bool is_window_modified(obs_properties_t *props, obs_property_t *prop, obs_data_t *settings)
@@ -869,6 +1002,9 @@ static obs_properties_t *vkcapture_source_get_properties(void *data)
     if (!ctx || cursor_enabled(ctx)) {
         obs_properties_add_bool(props, "show_cursor", obs_module_text("CaptureCursor"));
     }
+
+    obs_properties_add_text(props, "window_title_filter",
+            obs_module_text("WindowTitleFilter"), OBS_TEXT_DEFAULT);
 
     obs_properties_add_bool(props, "allow_transparency", obs_module_text("AllowTransparency"));
 
@@ -1066,20 +1202,48 @@ static void *server_thread_run(void *data)
                 continue;
             }
 
-            uint8_t buf[CAPTURE_TEXTURE_DATA_SIZE];
+            uint8_t buf[CAPTURE_MAX_DATA_SIZE];
             struct msghdr msg = {0};
-            struct iovec io = {
-                .iov_base = buf,
-                .iov_len = CAPTURE_TEXTURE_DATA_SIZE,
-            };
-            msg.msg_iov = &io;
-            msg.msg_iovlen = 1;
+            struct iovec io = {0};
 
             char cmsg_buf[CMSG_SPACE(sizeof(int)) * 4];
-            msg.msg_control = cmsg_buf;
-            msg.msg_controllen = sizeof(cmsg_buf);
 
             while (true) {
+                uint8_t msg_type = 0;
+                const ssize_t peek_n = recv(client->sockfd, &msg_type, 1, MSG_PEEK | MSG_NOSIGNAL);
+                if (peek_n == -1) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    if (errno != ECONNRESET) {
+                        blog(LOG_ERROR, "Socket recv error: %s", strerror(errno));
+                    }
+                }
+                if (peek_n <= 0) {
+                    server_cleanup_client(client);
+                    break;
+                }
+
+                size_t expected_len = 0;
+                if (msg_type == CAPTURE_CLIENT_DATA_TYPE) {
+                    expected_len = CAPTURE_CLIENT_DATA_SIZE;
+                } else if (msg_type == CAPTURE_TEXTURE_DATA_TYPE) {
+                    expected_len = CAPTURE_TEXTURE_DATA_SIZE;
+                } else if (msg_type == CAPTURE_TITLE_DATA_TYPE) {
+                    expected_len = CAPTURE_TITLE_DATA_SIZE;
+                } else {
+                    blog(LOG_WARNING, "Unknown message type %u from client %d", msg_type, client->id);
+                    server_cleanup_client(client);
+                    break;
+                }
+
+                io.iov_base = buf;
+                io.iov_len = expected_len;
+                msg.msg_iov = &io;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cmsg_buf;
+                msg.msg_controllen = sizeof(cmsg_buf);
+
                 const ssize_t n = recvmsg(client->sockfd, &msg, MSG_NOSIGNAL);
                 if (n == -1) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -1089,20 +1253,23 @@ static void *server_thread_run(void *data)
                         blog(LOG_ERROR, "Socket recv error: %s", strerror(errno));
                     }
                 }
-                if (n <= 0) {
+                if (n <= 0 || (size_t)n != expected_len) {
                     server_cleanup_client(client);
                     break;
                 }
 
                 if (buf[0] == CAPTURE_CLIENT_DATA_TYPE) {
-                    if (io.iov_len != CAPTURE_CLIENT_DATA_SIZE) {
-                        server_cleanup_client(client);
-                        break;
-                    }
                     pthread_mutex_lock(&server.mutex);
                     memcpy(&client->cdata, buf, CAPTURE_CLIENT_DATA_SIZE);
+                    client->cdata.exe[sizeof(client->cdata.exe) - 1] = '\0';
                     pthread_mutex_unlock(&server.mutex);
-                    break;
+                } else if (buf[0] == CAPTURE_TITLE_DATA_TYPE) {
+                    const struct capture_title_data *title_data = (const struct capture_title_data *)buf;
+                    pthread_mutex_lock(&server.mutex);
+                    memcpy(client->window_title, title_data->title, sizeof(client->window_title));
+                    client->window_title[sizeof(client->window_title) - 1] = '\0';
+                    pthread_mutex_unlock(&server.mutex);
+                    blog(LOG_DEBUG, "Client %d window title: '%s'", client->id, client->window_title);
                 } else if (buf[0] == CAPTURE_TEXTURE_DATA_TYPE) {
                     pthread_mutex_lock(&server.mutex);
                     memcpy(&client->tdata, buf, CAPTURE_TEXTURE_DATA_SIZE);
@@ -1115,18 +1282,17 @@ static void *server_thread_run(void *data)
                     }
 
                     const size_t nfd = (cmsgh->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int);
+                    if (nfd > 4 || client->tdata.nfd != nfd) {
+                        for (size_t i = 0; i < nfd; ++i) {
+                            close(((int *)CMSG_DATA(cmsgh))[i]);
+                        }
+                        server_cleanup_client(client);
+                        break;
+                    }
 
                     int buf_fds[4] = {-1, -1, -1, -1};
                     for (size_t i = 0; i < nfd; ++i) {
                         buf_fds[i] = ((int*)CMSG_DATA(cmsgh))[i];
-                    }
-
-                    if (io.iov_len != CAPTURE_TEXTURE_DATA_SIZE || client->tdata.nfd != nfd) {
-                        for (size_t i = 0; i < nfd; ++i) {
-                            close(buf_fds[i]);
-                        }
-                        server_cleanup_client(client);
-                        break;
                     }
 
                     pthread_mutex_lock(&server.mutex);
