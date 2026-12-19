@@ -25,10 +25,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <errno.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <inttypes.h>
 #include <sys/un.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
@@ -83,6 +86,7 @@ typedef struct {
 
 static struct {
     bool quit;
+    bool thread_running;
     int eventfd;
     pthread_t thread;
     pthread_mutex_t mutex;
@@ -113,6 +117,7 @@ typedef struct {
 } vkcapture_source_t;
 
 static bool server_wakeup();
+static bool server_start_thread();
 static void vkcapture_get_hooked(void *data, calldata_t *cd);
 
 static const char *import_attempt_str(enum vkcapture_import_attempt attempt)
@@ -349,6 +354,8 @@ static void vkcapture_source_update(void *data, obs_data_t *settings)
 
 static void *vkcapture_source_create(obs_data_t *settings, obs_source_t *source)
 {
+    server_start_thread();
+
     ++source_instances;
 
     vkcapture_source_t *ctx = bzalloc(sizeof(vkcapture_source_t));
@@ -990,9 +997,60 @@ static void *server_thread_run(void *data)
 
     int bufid = 0;
     int clientid = 0;
+    int pathfd = -1;
+    char pathbuf[sizeof(((struct sockaddr_un *)0)->sun_path)] = "";
 
-    da_init(server.fds);
-    da_init(server.clients);
+    /* A pathname socket, unlike an abstract one, is reachable from any network
+     * namespace (titles that unshare(CLONE_NEWNET)). Bound in addition to the
+     * abstract socket so stock layers keep working. It lives in a subdirectory
+     * of XDG_RUNTIME_DIR because flatpak only exposes bind-mounted
+     * subdirectories of that directory, never top-level files. */
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) {
+        char dirbuf[sizeof(((struct sockaddr_un *)0)->sun_path)] = "";
+        const int dlen = snprintf(dirbuf, sizeof(dirbuf), "%s/obs-vkcapture", xdg);
+        if (dlen > 0 && dlen < (int)sizeof(dirbuf)) {
+            if (mkdir(dirbuf, 0700) < 0 && errno != EEXIST) {
+                blog(LOG_ERROR, "Cannot create unix socket directory %s: %d", dirbuf, errno);
+            } else {
+                const int len = snprintf(pathbuf, sizeof(pathbuf),
+                        "%s/obs-vkcapture/com.obsproject.vkcapture", xdg);
+                if (len > 0 && len < (int)sizeof(pathbuf)) {
+                    struct sockaddr_un paddr;
+                    memset(&paddr, 0, sizeof(paddr));
+                    paddr.sun_family = PF_LOCAL;
+                    memcpy(paddr.sun_path, pathbuf, len + 1);
+
+                    pathfd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+                    if (pathfd != -1 && bind(pathfd, (const struct sockaddr *)&paddr, sizeof(paddr)) < 0) {
+                        /* EADDRINUSE: either a live copy of us serves the socket, or the
+                         * file is stale. Only replace it when nothing answers. */
+                        if (connect(pathfd, (const struct sockaddr *)&paddr, sizeof(paddr)) != -1
+                                || errno != ECONNREFUSED) {
+                            blog(LOG_INFO, "Pathname unix socket %s already served", pathbuf);
+                            close(pathfd);
+                            pathfd = -1;
+                            pathbuf[0] = '\0';
+                        } else {
+                            unlink(pathbuf);
+                            if (bind(pathfd, (const struct sockaddr *)&paddr, sizeof(paddr)) < 0) {
+                                blog(LOG_ERROR, "Cannot bind unix socket to %s: %d", pathbuf, errno);
+                                close(pathfd);
+                                pathfd = -1;
+                                pathbuf[0] = '\0';
+                            }
+                        }
+                    }
+                    if (pathfd != -1 && listen(pathfd, 1) < 0) {
+                        blog(LOG_ERROR, "Cannot listen on unix socket bound to %s: %d", pathbuf, errno);
+                        close(pathfd);
+                        pathfd = -1;
+                        pathbuf[0] = '\0';
+                    }
+                }
+            }
+        }
+    }
 
     struct sockaddr_un addr;
     addr.sun_family = PF_LOCAL;
@@ -1003,16 +1061,29 @@ static void *server_thread_run(void *data)
     int ret = bind(sockfd, (const struct sockaddr *)&addr, sizeof(addr.sun_family) + sizeof(sockname));
     if (ret < 0) {
         blog(LOG_ERROR, "Cannot bind unix socket to %s: %d", addr.sun_path, errno);
+        close(sockfd);
+        sockfd = -1;
+    }
+
+    if (sockfd != -1) {
+        ret = listen(sockfd, 1);
+        if (ret < 0) {
+            blog(LOG_ERROR, "Cannot listen on unix socket bound to %s: %d", addr.sun_path, errno);
+            close(sockfd);
+            sockfd = -1;
+        }
+    }
+
+    if (sockfd == -1 && pathfd == -1) {
         return NULL;
     }
 
-    ret = listen(sockfd, 1);
-    if (ret < 0) {
-        blog(LOG_ERROR, "Cannot listen on unix socket bound to %s: %d", addr.sun_path, errno);
-        return NULL;
+    if (sockfd != -1) {
+        server_add_fd(sockfd, POLLIN);
     }
-
-    server_add_fd(sockfd, POLLIN);
+    if (pathfd != -1) {
+        server_add_fd(pathfd, POLLIN);
+    }
     server_add_fd(server.eventfd, POLLIN);
 
     while (true) {
@@ -1031,8 +1102,15 @@ static void *server_thread_run(void *data)
             }
         }
 
-        if (server_has_event_on_fd(sockfd)) {
-            int clientfd = accept4(sockfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        int listenfd = -1;
+        if (sockfd != -1 && server_has_event_on_fd(sockfd)) {
+            listenfd = sockfd;
+        }
+        if (listenfd == -1 && pathfd != -1 && server_has_event_on_fd(pathfd)) {
+            listenfd = pathfd;
+        }
+        if (listenfd != -1) {
+            int clientfd = accept4(listenfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (clientfd >= 0) {
                 vkcapture_client_t client = {0};
                 memset(&client.buf_fds, -1, sizeof(client.buf_fds));
@@ -1147,12 +1225,34 @@ static void *server_thread_run(void *data)
         server_cleanup_client(server.clients.array);
     }
 
-    close(sockfd);
+    if (sockfd != -1) {
+        close(sockfd);
+    }
+    if (pathfd != -1) {
+        close(pathfd);
+        if (pathbuf[0] != '\0') {
+            unlink(pathbuf);
+        }
+    }
 
     da_free(server.clients);
     da_free(server.fds);
 
     return NULL;
+}
+
+static bool server_start_thread()
+{
+    if (server.thread_running) {
+        return true;
+    }
+    if (pthread_create(&server.thread, NULL, server_thread_run, NULL) != 0) {
+        blog(LOG_ERROR, "Failed to create thread");
+        return false;
+    }
+    pthread_setname_np(server.thread, PLUGIN_NAME);
+    server.thread_running = true;
+    return true;
 }
 
 bool obs_module_load(void)
@@ -1174,11 +1274,13 @@ bool obs_module_load(void)
     }
 
     pthread_mutex_init(&server.mutex, NULL);
-    if (pthread_create(&server.thread, NULL, server_thread_run, NULL) != 0) {
-        blog(LOG_ERROR, "Failed to create thread");
-        return false;
-    }
-    pthread_setname_np(server.thread, PLUGIN_NAME);
+    da_init(server.fds);
+    da_init(server.clients);
+
+    /* The server thread is started with the first source instance
+     * (vkcapture_source_create) so that when OBS loads this plugin twice
+     * (user + system dir), only the copy that owns the sources serves the
+     * capture socket. */
 
     obs_register_source(&vkcapture_input);
     blog(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
@@ -1189,7 +1291,7 @@ bool obs_module_load(void)
 void obs_module_unload()
 {
     server.quit = true;
-    if (server_wakeup()) {
+    if (server.thread_running && server_wakeup()) {
         pthread_join(server.thread, NULL);
     }
 
