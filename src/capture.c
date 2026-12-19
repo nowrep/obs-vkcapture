@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "utils.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <errno.h>
@@ -76,18 +77,13 @@ static bool get_exe(char *buf, size_t bufsize)
     return true;
 }
 
-static bool capture_try_connect()
+static bool capture_try_connect_addr(struct sockaddr_un *addr, socklen_t addrlen)
 {
-    const char sockname[] = "/com/obsproject/vkcapture";
-
-    struct sockaddr_un addr;
-    addr.sun_family = PF_LOCAL;
-    addr.sun_path[0] = '\0'; // Abstract socket
-    memcpy(&addr.sun_path[1], sockname, sizeof(sockname) - 1);
-
     int sock = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int ret = connect(sock, (const struct sockaddr *)&addr, sizeof(addr.sun_family) + sizeof(sockname));
-    if (ret == -1) {
+    if (sock == -1) {
+        return false;
+    }
+    if (connect(sock, (const struct sockaddr *)addr, addrlen) == -1) {
         close(sock);
         return false;
     }
@@ -112,6 +108,37 @@ static bool capture_try_connect()
     }
 
     return true;
+}
+
+static bool capture_try_connect()
+{
+    /* A pathname socket, unlike an abstract one, is reachable from any network
+     * namespace: titles that unshare(CLONE_NEWNET) can still reach OBS. It
+     * lives in a subdirectory of XDG_RUNTIME_DIR because flatpak only exposes
+     * bind-mounted subdirectories of that directory, never top-level files. */
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) {
+        struct sockaddr_un paddr;
+        memset(&paddr, 0, sizeof(paddr));
+        const int len = snprintf(paddr.sun_path, sizeof(paddr.sun_path),
+                "%s/obs-vkcapture/com.obsproject.vkcapture", xdg);
+        if (len > 0 && len < (int)sizeof(paddr.sun_path)) {
+            paddr.sun_family = PF_LOCAL;
+            if (capture_try_connect_addr(&paddr, sizeof(paddr))) {
+                return true;
+            }
+        }
+    }
+
+    const char sockname[] = "/com/obsproject/vkcapture";
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = PF_LOCAL;
+    addr.sun_path[0] = '\0'; // Abstract socket
+    memcpy(&addr.sun_path[1], sockname, sizeof(sockname) - 1);
+
+    return capture_try_connect_addr(&addr, sizeof(addr.sun_family) + sizeof(sockname));
 }
 
 void capture_init()
