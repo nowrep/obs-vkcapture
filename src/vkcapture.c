@@ -86,6 +86,7 @@ typedef struct {
 
 static struct {
     bool quit;
+    bool thread_running;
     int eventfd;
     pthread_t thread;
     pthread_mutex_t mutex;
@@ -116,6 +117,7 @@ typedef struct {
 } vkcapture_source_t;
 
 static bool server_wakeup();
+static bool server_start_thread();
 static void vkcapture_get_hooked(void *data, calldata_t *cd);
 
 static const char *import_attempt_str(enum vkcapture_import_attempt attempt)
@@ -352,6 +354,8 @@ static void vkcapture_source_update(void *data, obs_data_t *settings)
 
 static void *vkcapture_source_create(obs_data_t *settings, obs_source_t *source)
 {
+    server_start_thread();
+
     ++source_instances;
 
     vkcapture_source_t *ctx = bzalloc(sizeof(vkcapture_source_t));
@@ -996,9 +1000,6 @@ static void *server_thread_run(void *data)
     int pathfd = -1;
     char pathbuf[sizeof(((struct sockaddr_un *)0)->sun_path)] = "";
 
-    da_init(server.fds);
-    da_init(server.clients);
-
     /* A pathname socket, unlike an abstract one, is reachable from any network
      * namespace (titles that unshare(CLONE_NEWNET)). Bound in addition to the
      * abstract socket so stock layers keep working. It lives in a subdirectory
@@ -1240,6 +1241,20 @@ static void *server_thread_run(void *data)
     return NULL;
 }
 
+static bool server_start_thread()
+{
+    if (server.thread_running) {
+        return true;
+    }
+    if (pthread_create(&server.thread, NULL, server_thread_run, NULL) != 0) {
+        blog(LOG_ERROR, "Failed to create thread");
+        return false;
+    }
+    pthread_setname_np(server.thread, PLUGIN_NAME);
+    server.thread_running = true;
+    return true;
+}
+
 bool obs_module_load(void)
 {
     enum obs_nix_platform_type platform = obs_get_nix_platform();
@@ -1259,11 +1274,13 @@ bool obs_module_load(void)
     }
 
     pthread_mutex_init(&server.mutex, NULL);
-    if (pthread_create(&server.thread, NULL, server_thread_run, NULL) != 0) {
-        blog(LOG_ERROR, "Failed to create thread");
-        return false;
-    }
-    pthread_setname_np(server.thread, PLUGIN_NAME);
+    da_init(server.fds);
+    da_init(server.clients);
+
+    /* The server thread is started with the first source instance
+     * (vkcapture_source_create) so that when OBS loads this plugin twice
+     * (user + system dir), only the copy that owns the sources serves the
+     * capture socket. */
 
     obs_register_source(&vkcapture_input);
     blog(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
@@ -1274,7 +1291,7 @@ bool obs_module_load(void)
 void obs_module_unload()
 {
     server.quit = true;
-    if (server_wakeup()) {
+    if (server.thread_running && server_wakeup()) {
         pthread_join(server.thread, NULL);
     }
 
