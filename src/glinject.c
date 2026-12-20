@@ -1010,7 +1010,9 @@ static void gl_capture(void *display, void *surface, bool glx)
         return;
     }
 
-    capture_update_socket();
+    // The capture stays on the surface it starts on: give the app time to
+    // get past a short-lived first one.
+    capture_update_socket(false);
 
     if (capture_should_stop()) {
         gl_free();

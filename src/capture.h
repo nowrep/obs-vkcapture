@@ -90,7 +90,7 @@ struct capture_control_data {
 static_assert(sizeof(struct capture_control_data) == CAPTURE_CONTROL_DATA_SIZE, "size mismatch");
 
 void capture_init();
-void capture_update_socket();
+void capture_update_socket(bool fast_start);
 void capture_init_shtex(
         int width, int height, int format, int strides[4],
         int offsets[4], uint64_t modifier, uint32_t winid,

@@ -1222,7 +1222,7 @@ static void vk_capture(struct vk_data *data, VkQueue queue,
     // Use first swapchain ??
     struct vk_swap_data *swap = get_swap_data(data, info->pSwapchains[0]);
 
-    capture_update_socket();
+    capture_update_socket(true);
 
     if (capture_should_stop()) {
         vk_shtex_free(data);

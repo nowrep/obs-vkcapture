@@ -120,17 +120,24 @@ void capture_init()
     data.connfd = -1;
 }
 
-void capture_update_socket()
+void capture_update_socket(bool fast_start)
 {
     static int64_t last_check = 0;
+    static int64_t connected_at = 0;
     const int64_t now = os_time_get_nano();
-    if (now - last_check < 1000000000) {
+    // With fast_start, look for the reply on every frame right after connecting.
+    const bool waiting = fast_start && data.connfd >= 0 && !data.accepted
+        && now - connected_at < 1000000000;
+    if (!waiting && now - last_check < 1000000000) {
         return;
     }
     last_check = now;
 
-    if (data.connfd < 0 && !capture_try_connect()) {
-        return;
+    if (data.connfd < 0) {
+        if (!capture_try_connect()) {
+            return;
+        }
+        connected_at = now;
     }
 
     struct capture_control_data control;
