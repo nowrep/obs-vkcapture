@@ -615,6 +615,10 @@ static void vkcapture_source_render(void *data, gs_effect_t *effect)
 
     switch (source_space) {
     case GS_CS_SRGB:
+        // DMA-BUF imports can expose the encoded bytes even when sampled as sRGB.
+        // Use the existing shader conversion when the destination needs linear RGB.
+        if (!memory)
+            linear_sample = false;
         switch (current_space) {
         case GS_CS_SRGB:
             if (ctx->allow_transparency && !linear_sample)
